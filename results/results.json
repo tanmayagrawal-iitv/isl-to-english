@@ -1,0 +1,12 @@
+{
+  "test_bleu": 1.9010427348036065,
+  "test_rouge_l": 13.652967169928761,
+  "shuffled_pose_bleu": 0.15675584507898274,
+  "shuffled_pose_rouge_l": 7.5088421700292525,
+  "thoughts": 0,
+  "rel": true,
+  "vel": true,
+  "down": 2,
+  "train_clips": 77378,
+  "test_clips": 10983
+}

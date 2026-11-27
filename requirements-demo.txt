@@ -1,0 +1,10 @@
+# Live webcam demo (needs Python 3.12 because of the legacy MediaPipe solution)
+numpy<2
+mediapipe==0.10.14
+torch
+sentencepiece
+pandas
+tqdm
+sacrebleu
+rouge-score
+google-genai

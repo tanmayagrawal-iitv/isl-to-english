@@ -1,0 +1,661 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[a4paper,left=2.6cm,right=2.6cm,top=2.6cm,bottom=2.6cm,headheight=14pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[hidelinks]{hyperref}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\pagestyle{fancy}\fancyhf{}
+\lhead{\small\textit{\coursecode}}\rhead{\small\textit{ISL to English Translation}}
+\cfoot{\small\thepage}\renewcommand{\headrulewidth}{0.4pt}
+\fancypagestyle{plain}{\fancyhf{}\cfoot{\small\thepage}\renewcommand{\headrulewidth}{0pt}}
+
+\newcommand{\coursecode}{ITW -- Project Report}
+\newcommand{\bleu}{BLEU}
+
+\begin{document}
+% ------------------------------------------------------------------ title page
+\begin{titlepage}
+\centering
+\vspace*{1.0cm}
+{\Large\bfseries ITW Project Report\par}
+\vspace{1.5cm}
+{\Huge\bfseries Translating Indian Sign Language\\[4pt] into English from Body\\[4pt] and Hand Landmarks\par}
+\vspace{0.9cm}
+{\large A pose-based Transformer pipeline trained on iSign,\\ with LLM rewriting and a live webcam demonstration\par}
+\vspace{1.0cm}
+{\large Final Project --- Sign Language Translation\par}
+\vspace{1.3cm}
+{\Large\bfseries Team Members\par}
+\vspace{0.4cm}
+\begin{tabular}{ll}\toprule
+\textbf{Name} & \textbf{Roll Number}\\ \midrule
+Diya & 25075047\\
+Gunjan Gupta & 25075052\\
+Nilesh Kumar Gupta & 25075090\\
+Tanishq Agarwal & 25075134\\
+Tanmay Agrawal & 25075135\\
+\bottomrule\end{tabular}
+\vspace{0.7cm}
+
+Supervisor: Ankita Chand\par
+\vspace{0.5cm}
+Tools used: Python, PyTorch, MediaPipe, Google Colab, Gemini API\par
+\vfill
+November 2026
+\end{titlepage}
+
+\pagenumbering{roman}
+\tableofcontents
+\clearpage
+\pagenumbering{arabic}
+
+% ================================================================== 1 INTRODUCTION
+\section{Introduction}
+Sign languages are the main language of many Deaf and hard-of-hearing people. They are visual languages with their own grammar: meaning is carried by the shape, position and movement of the hands, by the body, and by the face.
+Automatic translation between a sign language and a spoken language would help communication, but it is difficult, and the field is still far from a solved problem \cite{bragg2019}.
+A system must turn a continuous video of hands, body and face into a sentence of a spoken language, usually without any word-by-word alignment between the signs and the words.
+
+Early systems classified isolated signs or fingerspelling. Recent work translates complete sentences, either through an intermediate representation of glosses or directly from video to text \cite{camgoz2018,camgoz2020}.
+Gloss-based pipelines have been criticised because a gloss sequence loses information and is not a faithful description of a signed language \cite{muller2023,yin2021}.
+Our project was motivated by a recent paper that treats gloss-free translation as a reasoning problem and inserts ``latent thoughts'' between the video encoder and the text decoder \cite{signthought2026}.
+That work uses RGB video features and large benchmarks. Our setting is much smaller: we use only body and hand \emph{landmarks}, an Indian Sign Language (ISL) dataset, a small model and the compute available to a student team, namely a CPU laptop and free cloud GPUs.
+
+This report describes the design, training and evaluation of a pipeline that translates ISL into English from MediaPipe landmarks \cite{lugaresi2019} on the iSign benchmark \cite{isign2024}.
+The aim is not to match published scores but to build a complete working system and to measure honestly what it does and does not learn.
+Because the absolute scores are low, much of the evaluation is devoted to controls that show whether the model reads the signing at all.
+
+\subsection{Objectives}
+\begin{itemize}
+\item Build a pipeline that translates ISL signing into English sentences from body and hand landmarks, using the iSign dataset.
+\item Train a Transformer encoder--decoder and compare input features: body and hands only, added hand-shape and motion features, and added face landmarks.
+\item Evaluate with controls that show whether the model uses the input (a shuffled-pose test and a loss-gap measure), and with bootstrap confidence intervals for the differences between runs.
+\item Study the effect of the amount of training data, of longer training, of a simplified ``latent thoughts'' module from the reference paper, and of repeat-blocking in decoding.
+\item Add an optional step that rewrites the model output with a large language model.
+\item Build a live webcam demonstration that runs the whole system on a laptop, and document the limits of the work.
+\end{itemize}
+
+\subsection{Specification summary}
+\begin{table}[H]\centering\small
+\caption{Specification of the translation system.}\label{tab:spec}
+\begin{tabular}{@{}p{4.2cm}p{10.2cm}@{}}\toprule
+Parameter & Value\\ \midrule
+Task & Sentence-level translation of Indian Sign Language into English\\
+Input & Body and hand landmarks from MediaPipe Holistic, 29 frames per second\\
+Dataset & iSign v1.1; 97,317 clips used (3--20 words per sentence)\\
+Model & Transformer encoder--decoder, 7.6--7.9 million parameters\\
+Output & Lower-case English sentence; optional rewriting by a Gemini model\\
+Training platform & Google Colab GPU, mixed precision (20--40 epochs)\\
+Evaluation & BLEU, ROUGE-L, shuffled-pose control, loss gap, content-word recall, bootstrap intervals\\
+Demonstration & Webcam on a Windows laptop (CPU), two cooperating programs\\
+Software & Python, PyTorch, MediaPipe, SentencePiece, sacreBLEU\\ \bottomrule
+\end{tabular}
+\end{table}
+
+% ================================================================== 2 DESIGN AND METHOD
+\section{Design and Method}
+\subsection{Principle of sentence-level translation}
+Let $X=(x_1,\dots,x_T)$ be the sequence of landmark vectors of one signed clip and $Y=(y_1,\dots,y_M)$ the English sentence.
+In the gloss-free setting used here, the only supervision is the pair $(X,Y)$: there are no word labels and no alignment between frames and words.
+The model defines the probability of a sentence one token at a time,
+\begin{equation}
+p_\theta(Y\mid X)=\prod_{m=1}^{M}p_\theta\!\left(y_m\mid y_{<m},X\right),
+\label{eq:seq}
+\end{equation}
+and is trained to maximise the likelihood of the reference sentence.
+At test time the sentence is generated token by token (greedy decoding).
+
+A Transformer \cite{vaswani2017} is a natural choice. The encoder reads the whole landmark sequence and builds a summary of the motion over time with self-attention,
+\begin{equation}
+\mathrm{Attn}(Q,K,V)=\mathrm{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}}\right)V,
+\label{eq:attn}
+\end{equation}
+and the decoder writes the sentence while attending to that summary.
+Landmarks were chosen instead of RGB video because they are small, fast to process and independent of background and clothing, so a model of a few million parameters can be trained on free hardware.
+
+Because the translations turn out to be poor, we need to know whether the model uses the signing at all. A model that ignores the input but has learned English well will still produce fluent sentences.
+We therefore evaluate every model twice: with the correct landmarks of each clip, and with the landmarks of a \emph{different} clip (the shuffled-pose control, Section~\ref{sec:eval}).
+If the two scores are close, the model is only a language model.
+
+\subsection{System overview}
+\begin{figure}[H]\centering
+\begin{tikzpicture}[node distance=0.35cm, >=Stealth,
+ box/.style={draw, rounded corners, align=center, font=\scriptsize, minimum height=1.0cm, minimum width=2.1cm, fill=teal!12}]
+\node[box] (a) {landmark data\\(iSign / webcam)};
+\node[box, right=of a] (b) {features\\134 values per frame};
+\node[box, right=of b] (c) {Transformer\\encoder--decoder};
+\node[box, right=of c] (d) {rough English\\sentence};
+\node[box, right=of d, fill=orange!18] (e) {LLM rewrite\\(optional)};
+\draw[->] (a)--(b); \draw[->] (b)--(c); \draw[->] (c)--(d); \draw[->] (d)--(e);
+\end{tikzpicture}
+\caption{Block diagram of the translation pipeline. The same chain is used for the dataset and for the live webcam demonstration.}\label{fig:pipeline}
+\end{figure}
+
+Figure~\ref{fig:pipeline} shows the pipeline. Table~\ref{tab:blocks} lists the parts and the code that implements them.
+
+\begin{table}[ht]\centering\small
+\caption{Parts of the system.}\label{tab:blocks}
+\begin{tabular}{@{}p{3.3cm}p{6.4cm}p{4.2cm}@{}}\toprule
+Part & Function & Code\\ \midrule
+Preprocessing & Landmark files to normalised arrays, filtering, splits & \texttt{preprocess.py}\\
+Model and training & Transformer, loss, checkpoints, per-epoch checks & \texttt{train.py}\\
+Evaluation & Loss gap, output statistics, bootstrap intervals & \texttt{check\_gap.py}, \texttt{analyze\_predictions.py}, \texttt{compare\_runs.py}\\
+Decoding test & Re-decode a trained model with repeat-blocking & \texttt{decode\_test.py}\\
+LLM rewriting & Gemini rewrite and its evaluation & \texttt{llm\_polish.py}\\
+Live demo & Camera program and translator program & \texttt{live\_cam.py}, \texttt{live\_translator.py}\\ \bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Dataset}
+We use iSign v1.1 \cite{isign2024}, which is distributed for non-commercial research under a gated licence. It contains a CSV file with an identifier (\texttt{uid}) and an English sentence for each clip, and a pose archive with one file per clip.
+Each pose file (Fig.~\ref{fig:inspect}) holds MediaPipe Holistic output at 29 frames per second: 33 body points, 468 face points, 21 points for each hand, and 33 world-coordinate body points.
+According to the iSign paper, the clips come from three public YouTube sources (government educational videos, an ISL news channel and a word-of-the-day channel), each video showing a single signer, and the English sentences come from captions (news), from speech recognition of the narration (educational videos) or from the channel's own text; the authors also centre the keypoints on the shoulder midpoint. The translations are therefore semi-automatic: a random sample of 593 pairs was translated again by three certified ISL signers, and the BLEU-4 between the dataset sentences and the signers' sentences was 69.3 (ROUGE-L 81.9) \cite{isign2024}. This is an indication of the label noise that any model trained on the data has to live with.
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.86\textwidth]{figures/screens/s_inspect.png}
+\caption{Output of \texttt{inspect\_pose.py} on one pose file and on the CSV: 342 frames, one person, 576 points, 3 coordinates, 29 fps; the five components; the CSV columns; and the sentence-length statistics.}\label{fig:inspect}
+\end{figure}
+
+\begin{table}[ht]\centering\small
+\caption{Dataset summary.}\label{tab:data}
+\begin{tabular}{@{}ll@{}}\toprule
+Source & iSign v1.1 (gated, non-commercial research licence)\\
+CSV rows / pose files / matched & 127,237 / 108,371 / 108,371\\
+Clips used (3--20 words) & 97,317\\
+Train / validation / test & 77,378 / 8,956 / 10,983 (split by source video)\\
+Sentence length (all rows with text) & mean 10.7, median 10, maximum 66 words\\
+Frame rate & 29 fps (we use every second frame)\\ \bottomrule
+\end{tabular}
+\end{table}
+
+We keep clips whose sentence has between 3 and 20 words, which leaves 97,317 clips. We split \emph{by source video}, never by clip, using a hash of the video identifier (80\%/10\%/10\%), so that clips from one video cannot appear in both training and test data.
+
+\subsection{Landmark features}
+Each frame is reduced to 25 upper-body points and 21 points for each hand, with $x$ and $y$ coordinates only, giving 134 values.
+Let $\mathbf p_{t,k}\in\mathbb R^2$ be landmark $k$ in frame $t$, and let $\mathrm{LS}$ and $\mathrm{RS}$ be the shoulders. Coordinates are centred and scaled,
+\begin{equation}
+\tilde{\mathbf p}_{t,k}=\frac{\mathbf p_{t,k}-\mathbf c_t}{s},\qquad
+\mathbf c_t=\tfrac12\left(\mathbf p_{t,\mathrm{LS}}+\mathbf p_{t,\mathrm{RS}}\right),\qquad
+s=\operatorname*{median}_t\left\lVert\mathbf p_{t,\mathrm{LS}}-\mathbf p_{t,\mathrm{RS}}\right\rVert,
+\label{eq:norm}
+\end{equation}
+which removes the dependence on the position of the signer and the distance to the camera. Points that the tracker did not find stay exactly zero, so the model can tell ``not detected'' from a real position.
+We keep every second frame (about 14.5 frames per second) and uniformly down-sample clips longer than 150 frames. The depth ($z$) coordinate is not used because its scaling in the stored files is unknown.
+
+Three optional feature groups are computed on the fly (Table~\ref{tab:feat}). \emph{Hand shape} gives each hand's points relative to its own wrist. \emph{Motion} gives the frame-to-frame difference,
+$\mathbf v_{t,k}=5\,(\tilde{\mathbf p}_{t,k}-\tilde{\mathbf p}_{t-1,k})$, set to zero if either point is missing.
+\emph{Face points} add 60 points (lips and eyebrows) expressed relative to the nose tip and scaled by the median distance between the eye corners,
+\begin{equation}
+\tilde{\mathbf q}_{t,j}=\frac{\mathbf q_{t,j}-\mathbf q_{t,\mathrm{nose}}}{s_f},
+\label{eq:face}
+\end{equation}
+so they measure facial expression and mouth shape and not the position of the head. The hands already use all 21 points that MediaPipe provides, so they cannot be extended with more points.
+
+\begin{table}[ht]\centering\small
+\caption{Input feature sets and model sizes of the three full-data runs.}\label{tab:feat}
+\begin{tabular}{@{}llrr@{}}\toprule
+Run & Features & Values per frame & Parameters\\ \midrule
+R1 & body + hands & 134 & 7.6\,M\\
+R2 & R1 + hand shape + motion; time compression $\times2$ & 352 & 7.9\,M\\
+R3 & R2 + 60 face points (motion also computed on the face) & 592 & 7.9\,M\\ \bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Model architecture}
+The model is a Transformer encoder--decoder with model width 256, four attention heads, a feed-forward width of 1024, three layers in each stack, pre-layer normalisation with a final normalisation \cite{xiong2020}, sinusoidal positional encodings and dropout 0.1 (Table~\ref{tab:hyper}).
+A linear layer followed by layer normalisation projects the landmark features into the model width. For R2 and R3 a strided one-dimensional convolution (kernel 3, stride 2) halves the number of time steps before the encoder, which makes training faster.
+Text is lower-cased and split into pieces with a SentencePiece vocabulary of 4,000 pieces trained on the training sentences \cite{kudo2018}; sentences are limited to 46 pieces plus start and end markers.
+
+\paragraph{Latent thoughts (simplified).} Following the idea of the reference paper \cite{signthought2026}, we tested a simplified version: eight learned query vectors attend to the encoder output through a two-layer decoder with a causal mask over the thoughts,
+and the result is appended to the encoder output as extra memory for the text decoder. We did not implement the paper's Sinkhorn routing, its regularisers or its plan-then-ground decoder.
+
+\subsection{Training procedure}
+The loss is cross-entropy with label smoothing $\varepsilon=0.1$ \cite{szegedy2016}: the target distribution is $(1-\varepsilon)$ on the correct piece and $\varepsilon/V$ on every piece ($V=4000$).
+We use AdamW \cite{loshchilov2019} with a linear warm-up followed by inverse-square-root decay,
+\begin{equation}
+\eta(s)=\eta_{\max}\,\min\!\left(\frac{s}{200},\sqrt{\frac{200}{s}}\right),\qquad \eta_{\max}=5\times10^{-4},
+\label{eq:lr}
+\end{equation}
+where $s$ is the step. Training inputs receive small Gaussian noise (standard deviation 0.01 on detected points). Gradients are clipped at 1.0 and the full-data runs use mixed-precision arithmetic \cite{micikevicius2018}.
+After every epoch the model is evaluated on 2,000 validation clips, and the checkpoint with the lowest validation loss is kept. The training script also saves its state each epoch, so that a run can be resumed after a Colab disconnection.
+The models are written in PyTorch \cite{paszke2019}.
+
+\begin{table}[ht]\centering\small
+\caption{Hyper-parameters of the full-data runs.}\label{tab:hyper}
+\begin{tabular}{@{}p{6.4cm}p{8.0cm}@{}}\toprule
+Model width / heads / feed-forward width & 256 / 4 / 1024\\
+Encoder layers / decoder layers & 3 / 3\\
+Dropout / label smoothing & 0.1 / 0.1\\
+Vocabulary / maximum sentence length & 4,000 pieces / 46 pieces + start and end markers\\
+Optimiser / peak learning rate / weight decay & AdamW / $5\times10^{-4}$ / 0.01\\
+Warm-up / gradient clipping & 200 steps / 1.0\\
+Batch size / epochs & 64 / 20 (R1, R2, R3); R2 continued to 40 epochs\\
+Earlier runs on 20k and 60k clips & batch size 32, 30 epochs, first version of the training script\\
+Hardware & Google Colab GPU (NVIDIA driver 580.82.07, CUDA 13.0); Python 3.13 with Colab's preinstalled PyTorch\\ \bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Decoding and LLM rewriting}\label{sec:decode}
+Sentences are generated greedily with at most 48 pieces. We also tested \emph{repeat-blocking}: at each step any piece that would complete a three-piece sequence already present in the sentence is forbidden, which prevents loops such as ``usa, usa, usa''.
+
+The model's output is a rough English sentence. An optional step sends it to a Gemini model \cite{geminiapi} with the instruction to rewrite it as one grammatical sentence using only the meaning already present, with no new names, numbers or places (temperature 0).
+The script uses the Gemini API model alias \texttt{gemini-flash-latest} by default. The step can improve grammar but cannot recover meaning that the translation model lost; it was implemented but not evaluated quantitatively (Section~\ref{sec:llm}).
+
+\subsection{Evaluation set-up}\label{sec:eval}
+\paragraph{Scores.} We report corpus \bleu{} \cite{papineni2002}, computed with sacreBLEU \cite{post2018}, and ROUGE-L F1 \cite{lin2004} on lower-cased text.
+As \bleu{} is very small at this scale, we add \emph{content-word recall}: for clip $i$ with reference $y_i$ and output $\hat y_i$, and $C(\cdot)$ the set of words that are not common function words,
+\begin{equation}
+R=\frac1N\sum_{i=1}^{N}\frac{\lvert C(y_i)\cap C(\hat y_i)\rvert}{\max(1,\lvert C(y_i)\rvert)}.
+\label{eq:recall}
+\end{equation}
+We also report the share of outputs with at least one correct content word, the share with at least half of them, the number of exact matches, and the share of distinct outputs.
+
+\paragraph{Shuffled-pose control and loss gap.} Every test clip is translated with the landmarks of another clip from the same batch. The \emph{loss gap} is the difference between the teacher-forced cross-entropy with shuffled poses and with the real poses on the same sentences,
+\begin{equation}
+\Delta=L_{\mathrm{shuffled}}-L_{\mathrm{real}}.
+\label{eq:gap}
+\end{equation}
+A gap near zero means the model is only a language model; a large positive gap means the input is used.
+
+\paragraph{Confidence intervals.} We resample the 10,983 test clips 300 times with replacement and report 95\% percentile intervals for \bleu{}, and for the differences between two runs using the same resamples (a paired test \cite{koehn2004}).
+This captures test-set noise only: each configuration was trained once, so training randomness is not included.
+
+\begin{table}[ht]\centering\small
+\caption{Experiments. All full-data runs use the \texttt{processed\_face} data (97,317 clips); \texttt{--face none} ignores the stored face columns.}\label{tab:exp}
+\begin{tabular}{@{}p{2.6cm}p{6.8cm}p{1.6cm}p{3.3cm}@{}}\toprule
+Run & Main options & Epochs & Purpose\\ \midrule
+20k baseline & 15,855 training clips, width 256, 3 layers & 30 & effect of data size\\
+20k + thoughts & as above, 8 latent thoughts & 30 & latent thoughts\\
+60k baseline & 60k-clip subset, width 256, 3 layers & 30 & effect of data size\\
+R1 & \texttt{--face none} & 20 & full-data baseline\\
+R2 & \texttt{--face none --rel --vel --down 2} & 20, then 40 & richer features; final model\\
+R3 & \texttt{--rel --vel --down 2} (with face points) & 20 & effect of face points\\
+Decoding test & R2 (40 epochs), \texttt{--no\_repeat 3} & -- & repeat-blocking\\ \bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Live demonstration}
+\begin{figure}[H]\centering
+\begin{tikzpicture}[node distance=0.5cm, >=Stealth,
+ box/.style={draw, rounded corners, align=center, font=\scriptsize, minimum height=0.95cm, minimum width=2.4cm, fill=teal!12}]
+\node[box] (cam) {webcam};
+\node[box, right=of cam] (lm) {MediaPipe\\landmarks};
+\node[box, right=of lm] (cut) {utterance\\cutter};
+\node[box, below=0.9cm of cut, fill=orange!18] (ex) {shared folder\\\texttt{exchange/}};
+\node[box, left=of ex] (mod) {Transformer\\(PyTorch)};
+\node[box, left=of mod] (txt) {English text\\shown on screen};
+\draw[->] (cam)--(lm); \draw[->] (lm)--(cut); \draw[->] (cut)--node[right,font=\scriptsize]{utterance}(ex);
+\draw[->] (ex)--(mod); \draw[->] (mod)--node[above,font=\scriptsize]{text}(txt);
+\node[font=\scriptsize,above=0.05cm of lm] {camera program (Python 3.12)};
+\node[font=\scriptsize,below=0.05cm of mod] {translator program (Python 3.14)};
+\end{tikzpicture}
+\caption{Live demonstration: two programs exchange utterances and results through a folder.}\label{fig:live}
+\end{figure}
+The camera program tracks landmarks with the same legacy MediaPipe Holistic solution that produced the dataset and builds exactly the same features. A signed utterance starts when a hand has been above the shoulder line plus 1.3 shoulder widths for 0.25\,s
+and ends when the hands have been down for 0.9\,s (minimum 0.8\,s, maximum 10\,s, 0.3\,s padding). The utterance is resampled to 29 frames per second and sent to the translator, which writes the English text back to be shown on the video.
+Two programs are needed because the legacy MediaPipe solution requires Python 3.12, whereas the application-control policy of the Windows laptop blocked PyTorch in that environment (Section~\ref{sec:live}).
+
+% ================================================================== 3 RESULTS
+\section{Results and Discussion}
+\subsection{Data preparation}
+All 108,371 pose files match a row of the CSV (Fig.~\ref{fig:match}); the remaining 18,866 CSV rows have identifiers of a different format and no pose file, and they are not used.
+The sentences are short: the median length is 10 words and three quarters of them have at most 14 words (Fig.~\ref{fig:inspect}).
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_match.png}
+\caption{Output of \texttt{check\_match.py}: 108,371 pose files, 127,237 CSV rows, and 108,371 CSV identifiers that have a pose file.}\label{fig:match}
+\end{figure}
+
+Processing every clip into features, with the 60 face points, took 25 minutes 15 seconds at 64 clips per second on the laptop, skipped no clip, and produced arrays of 254 values per frame (134 plus 120 face values),
+stored in a 4.1\,GB archive (Fig.~\ref{fig:prep}). Of the 108,044 clips that have a pose file and a sentence, 97,317 (90\%) have between 3 and 20 words and were used. The splits are 77,378 / 8,956 / 10,983 clips.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_preprocess.png}
+\caption{Output of \texttt{preprocess.py} for the full dataset: 97,317 usable pairs, no skipped clips, feature dimension 254, and the train/validation/test counts.}\label{fig:prep}
+\end{figure}
+
+\subsection{Training behaviour}
+Figure~\ref{fig:curves} and the Colab logs in Figs.~\ref{fig:r2log} and~\ref{fig:r3log} show the 20-epoch runs. For R2 the validation loss falls from 4.78 to 3.96 and the loss gap rises from $+0.14$ to $+0.73$;
+for R3 the loss falls from 4.77 to 3.99 and the gap rises from $+0.15$ to $+0.70$. The loss had not converged after 20 epochs, and the gap grew at every epoch, which means the model keeps learning to use the signing.
+The validation \bleu{} (on only 2,000 clips) is noisy but rises from about 0.3 to 2.0 for R2 and from 0.3 to 1.8 for R3. An epoch took about 108\,s for R1, 135\,s for R2 and 172\,s for R3, so a 20-epoch run took about 36, 45 and 57 minutes (Table~\ref{tab:epoch20}).
+
+\begin{table}[ht]\centering\small
+\caption{Validation results after epoch 20 (2,000 validation clips).}\label{tab:epoch20}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccc@{}}\toprule
+Run & Val.\ loss real / shuffled & Gap & Val.\ \bleu{} & Val.\ ROUGE-L & Time per epoch\\ \midrule
+R1 baseline & 3.981 / 4.649 & $+0.669$ & 1.87 & 13.96 & $\approx$108\,s\\
+R2 richer features & 3.960 / 4.685 & $+0.726$ & 2.01 & 14.25 & $\approx$135\,s\\
+R3 + face points & 3.987 / 4.686 & $+0.699$ & 1.79 & 13.49 & $\approx$172\,s\\ \bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_curves.pdf}
+\caption{Validation loss (left) and loss gap (right) per epoch for R2 and R3 (values read from the Colab logs). R1 is omitted because its log is incomplete.}\label{fig:curves}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.92\textwidth]{figures/screens/s_r2log.png}
+\caption{Colab log of run R2 (richer features, 20 epochs) with the test result printed at the end.}\label{fig:r2log}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_r3log.png}
+\caption{Colab log of run R3 (richer features and face points, input size 592, 20 epochs).}\label{fig:r3log}
+\end{figure}
+
+\subsection{Comparison of the three configurations}
+Table~\ref{tab:main} and Fig.~\ref{fig:bleu} give the test results of the three full-data runs after 20 epochs. R2 is nominally best on every measure, but the differences are small.
+The paired bootstrap (Fig.~\ref{fig:compare}) gives R2 minus R1 $=+0.08$ \bleu{} (95\% interval $-0.02$ to $+0.19$) and R3 minus R1 $=0.00$ ($-0.11$ to $+0.10$). Neither interval excludes zero, so we cannot claim that richer features or face points help.
+Face points also cost about 60\% more time per epoch (172\,s against 108\,s).
+
+\begin{table}[ht]\centering\small
+\caption{Test results of the full-data runs after 20 epochs (10,983 test clips). Intervals are 95\% bootstrap intervals. $^{*}$Validation-set gap (epoch 20); the other gaps are test-set values.}\label{tab:main}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}\toprule
+Run & \bleu{} (95\% interval) & \bleu{} shuffled & ROUGE-L real / shuffled & Test loss gap\\ \midrule
+R1 baseline & 1.59 (1.45--1.72) & 0.16 & 13.05 / 7.72 & $+0.67^{*}$\\
+R2 richer features & 1.66 (1.54--1.79) & 0.19 & 13.25 / 7.64 & $+0.74$\\
+R3 + face points & 1.58 (1.43--1.71) & 0.09 & 12.85 / 7.58 & $+0.73$\\ \bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.78\textwidth]{figures/fig_bleu.pdf}
+\caption{Test \bleu{} with 95\% bootstrap intervals; the grey bars are the shuffled-pose control. The last group is the final model (R2 trained for 40 epochs, Section~\ref{sec:final}).}\label{fig:bleu}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_compare.png}
+\caption{Output of \texttt{compare\_runs.py} for the three runs: \bleu{} with 95\% intervals and the paired differences.}\label{fig:compare}
+\end{figure}
+
+\subsection{Effect of the amount of data}
+Table~\ref{tab:scale} shows the baseline model trained on increasing amounts of data. Both \bleu{} and the loss gap grow with data. The rows are not a controlled comparison: the test sets differ in size, the 20k and 60k runs used the first version of the training script with 30 epochs and batch size 32,
+and the tokenizer was trained on different sentences, so the absolute losses cannot be compared across rows; the trend is the information.
+
+\begin{table}[ht]\centering\small
+\caption{Test results by amount of data. $^{*}$Validation-set gap (epoch 20); the other gaps are test-set values.}\label{tab:scale}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrcccc@{}}\toprule
+Run & Clips used & Test clips & \bleu{} real / shuffled & ROUGE-L real / shuffled & Test loss real / shuffled & Gap\\ \midrule
+20k baseline & 20,000 & 2,355 & 0.77 / 0.15 & 9.8 / 7.6 & 4.882 / 5.347 & $+0.46$\\
+20k + latent thoughts & 20,000 & 2,355 & 0.78 / 0.10 & 9.5 / 7.0 & 4.923 / 5.417 & $+0.49$\\
+60k baseline & 60,000 & 6,837 & 1.41 / 0.18 & 11.7 / 7.5 & 4.218 / 4.865 & $+0.65$\\
+R1 (full data) & 97,317 & 10,983 & 1.59 / 0.16 & 13.0 / 7.7 & -- & $+0.67^{*}$\\
+R2 (full data) & 97,317 & 10,983 & 1.66 / 0.19 & 13.3 / 7.6 & 3.997 / 4.735 & $+0.74$\\ \bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Does the model use the signing?}
+Yes. In every run the score with shuffled poses is about ten times lower than with the real poses (for R2, \bleu{} 0.19 against 1.66), and the loss gap is clearly positive. For R2 the test loss is 3.997 with the real poses and 4.735 with shuffled poses (Fig.~\ref{fig:r2gap}),
+which corresponds to a per-piece perplexity of about 54 against about 114: the right signing roughly halves the model's uncertainty about the sentence. The model therefore does read the signing; the problem is how little of the meaning it extracts, as the next section shows.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_r2gap.png}
+\caption{Output of \texttt{check\_gap.py} for run R2 (20 epochs): test loss with real poses 3.997, with shuffled poses 4.735, gap $+0.737$.}\label{fig:r2gap}
+\end{figure}
+
+\subsection{Qualitative analysis}
+Table~\ref{tab:stats} summarises the outputs of the 20-epoch runs and of the final model. About a quarter to a third of the outputs share at least one content word with the reference, but only about 2\% share half of them, and fewer than 0.2\% match exactly.
+Figures~\ref{fig:an1} and~\ref{fig:an2} show the full reports for R2. The exact matches are short, frequent phrases from classroom material (Table~\ref{tab:examples}); on open sentences the output is usually fluent but unrelated,
+and often one of a small set of stock sentences. In R2 the eight most frequent outputs (``what do you think?'' 64 times, ``let me tell you about it.'' 59 times, ``the video went viral on social media.'' 33 times, and so on) cover 275 of the 10,983 test clips (2.5\%); in R3 the eight most frequent cover 302 clips (2.7\%).
+
+\begin{table}[ht]\centering\small
+\caption{Output statistics on the test set.}\label{tab:stats}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccc@{}}\toprule
+Run & Content-word recall real / shuffled & $\ge1$ correct content word & $\ge50\%$ correct & Exact matches & Distinct outputs\\ \midrule
+60k baseline (6,837 clips) & 4.5\% / 0.7\% & 20.6\% & 1.5\% & 13 & 82.6\%\\
+R2, 20 epochs & 5.8\% / 0.7\% & 28.2\% & 1.6\% & 17 & 84.8\%\\
+R3, 20 epochs & 5.5\% / 0.8\% & 27.3\% & 1.6\% & 13 & 83.9\%\\
+R2, 40 epochs, repeat-blocking & 6.6\% / 0.8\% & 31.4\% & 2.0\% & 19 & 92.1\%\\ \bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_r2analysis1.png}
+\caption{Output of \texttt{analyze\_predictions.py} for R2 (20 epochs): scores, content-word recall, exact matches and \bleu{} by sentence length.}\label{fig:an1}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_r2analysis2.png}
+\caption{Continuation of the report for R2: the most repeated outputs, the best matches and a random sample of test sentences.}\label{fig:an2}
+\end{figure}
+
+\begin{table}[ht]\centering\small
+\caption{Test outputs of the final model (R2, 40 epochs, repeat-blocking).}\label{tab:examples}
+\begin{tabular}{@{}p{5.3cm}p{5.8cm}p{3.1cm}@{}}\toprule
+Reference & Model output & Comment\\ \midrule
+let me tell you about it. & let me tell you about it. & exact match\\
+page number 29 & page number 29 & exact match\\
+the video went viral. & the video went viral. & exact match\\
+question number one. & question number one. & exact match\\
+have a look. & have a look at the video. & right phrase, extra words\\
+she is a girl. & the girl is not blank. & partly right\\
+ok so i have a good news for all of you! & we are very happy to see what happens. & loosely related\\
+anupam kher responded that it was fine and she can use a wig. & when the media was azam, the media started, people were very worried about this. & unrelated\\
+recall the concept of one lakh or 100,000. & the first column is to make a measuring bottle of paper. & unrelated\\ \bottomrule
+\end{tabular}
+\end{table}
+
+The \bleu{} score depends on the sentence length. It is highest for sentences of 5--9 words and lowest for the longest sentences (Table~\ref{tab:length}, Fig.~\ref{fig:length}); in every length group the shuffled control scores far lower.
+One example of the repetition loops of greedy decoding, from the 20-epoch baseline, is the reference ``in india, haryana's transport office department'', for which the model wrote ``in india, there are many countries in the world, usa, usa, usa, usa,''.
+
+\begin{table}[ht]\centering\small
+\caption{\bleu{} (real / shuffled) and content-word recall (real / shuffled) by reference length.}\label{tab:length}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrccc@{}}\toprule
+Reference length & Test clips & R2, 20 epochs & R3, 20 epochs & R2, 40 epochs + repeat-blocking\\ \midrule
+$\le$4 words & 764 & 1.79 / 0.06;\ 7.0\% / 0.6\% & 1.66 / 0.06;\ 6.8\% / 0.6\% & 1.82 / 0.06;\ 8.1\% / 0.5\%\\
+5--9 words & 4,053 & 1.92 / 0.13;\ 5.7\% / 0.7\% & 1.92 / 0.06;\ 5.6\% / 0.8\% & 2.03 / 0.13;\ 6.4\% / 0.7\%\\
+10--14 words & 3,831 & 1.50 / 0.13;\ 5.8\% / 0.7\% & 1.43 / 0.10;\ 5.4\% / 0.7\% & 1.75 / 0.11;\ 6.8\% / 0.8\%\\
+15+ words & 2,335 & 1.29 / 0.20;\ 5.6\% / 0.9\% & 1.13 / 0.12;\ 5.1\% / 0.8\% & 1.56 / 0.16;\ 6.4\% / 0.8\%\\ \bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.8\textwidth]{figures/fig_length.pdf}
+\caption{Test \bleu{} by reference length (real poses) for R2, R3 and the final model.}\label{fig:length}
+\end{figure}
+
+\subsection{Latent thoughts}
+On the 20k-clip subset the simplified latent-thoughts module and the baseline tied: \bleu{} 0.78 against 0.77, loss gap $+0.49$ against $+0.46$ (Table~\ref{tab:scale}).
+We did not repeat this comparison on the full dataset, so the effect of latent thoughts at larger scale remains untested.
+
+\subsection{Longer training: the final model}\label{sec:final}
+The validation loss of R2 was still falling after 20 epochs, so R2 was trained for 40 epochs in total. The Colab check in Fig.~\ref{fig:ep40} confirms that 40 epochs were completed and that the test \bleu{} of the 40-epoch model is 1.9.
+Its test \bleu{} is 1.90 with a 95\% interval of 1.76 to 2.05, against 1.66 (1.54 to 1.79) after 20 epochs (Table~\ref{tab:final}). The intervals nearly separate, so the longer training probably helped, by about 0.24 \bleu{};
+a paired test was not possible because the saved 20-epoch prediction file was overwritten when the backup step was run after the 40-epoch training. The 20-epoch values quoted here are those printed when that run finished.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_epochs40.png}
+\caption{Colab check of the final run: 40 epochs completed; the saved results files all show a test \bleu{} of 1.9.}\label{fig:ep40}
+\end{figure}
+
+\begin{table}[ht]\centering\small
+\caption{The final model compared with the same model after 20 epochs (10,983 test clips).}\label{tab:final}
+\begin{tabular}{@{}lcc@{}}\toprule
+Quantity & R2, 20 epochs & R2, 40 epochs\\ \midrule
+Test \bleu{} (95\% interval) & 1.66 (1.54--1.79) & 1.90 (1.76--2.05)\\
+Test \bleu{} with shuffled poses & 0.19 & 0.16\\
+ROUGE-L real / shuffled & 13.25 / 7.64 & 13.70 / 7.55\\
+Content-word recall real / shuffled & 5.8\% / 0.7\% & 6.6\% / 0.8\%\\
+Outputs with $\ge1$ correct content word & 28.2\% & 31.4\%\\
+Exact matches & 17 & 19\\ \bottomrule
+\end{tabular}
+\end{table}
+The ROUGE-L, shuffled-pose and statistics values of the 40-epoch column are those of the repeat-blocking decoding of the same model, which scores the same \bleu{} as greedy decoding (next section).
+
+\subsection{Repeat-blocking}
+Greedy decoding sometimes loops. Blocking repeated three-piece sequences left the \bleu{} of the final model unchanged: 1.90 before and after, with a paired difference of $-0.01$ (95\% interval $-0.04$ to $+0.03$, Fig.~\ref{fig:dec}), so the setting does not change the score.
+With repeat-blocking the share of distinct outputs is 92.1\%, and the eight most frequent outputs (``what do you think?'' 61 times, ``let me tell you about it.'' 37 times, \dots) cover 206 test clips (1.9\%).
+The repetition loops were not counted separately, and no count without blocking exists for the 40-epoch model, so the benefit of the setting is only qualitative.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_decode.png}
+\caption{Output of \texttt{decode\_test.py} (test \bleu{} 1.90 with repeat-blocking, shuffled 0.16), of \texttt{compare\_runs.py} (before and after repeat-blocking), and the start of the report for the repeat-blocking outputs.}\label{fig:dec}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_decode2.png}
+\caption{Continuation of the report for the final model with repeat-blocking: the most repeated outputs, the best matches and random test sentences.}\label{fig:dec2}
+\end{figure}
+
+\subsection{LLM rewriting}\label{sec:llm}
+The rewriting step of Section~\ref{sec:decode} and its evaluation script were implemented: the script reports the \bleu{} and the content-word recall before and after the rewriting, the share of content words that the LLM adds, and a sheet for human ratings.
+The step was not evaluated quantitatively within this project, so we report no result for it and make no claim about its effect.
+Two expectations, which are not measurements, follow from the results above. The outputs of the translation model are already fluent English (their problem is meaning, not grammar), so there is little grammar to repair;
+and an LLM cannot supply content that the translation model lost, so the step cannot remove the main limitation of the system.
+
+\subsection{Live demonstration}\label{sec:live}
+The live system runs on a Windows laptop with a webcam. Because the legacy MediaPipe solution only exists for Python 3.12, whereas PyTorch worked on the laptop only in the main Python 3.14 installation (the application-control policy of Windows blocked it in the 3.12 environment, error 4551), the system is split into the two programs of Fig.~\ref{fig:live}.
+Figure~\ref{fig:translator} shows the translator program after start-up, waiting for utterances.
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.85\textwidth]{figures/screens/s_translator.png}
+\caption{The translator program (Python 3.14, PyTorch) started, running on the CPU and waiting for utterances from the camera program.}\label{fig:translator}
+\end{figure}
+
+The parts of the live system were first tested with synthetic data (Table~\ref{tab:livetest}). The features computed from live landmarks were identical to those of the preprocessing code (maximum difference 0.0), and the utterance cutter behaved as designed.
+
+\begin{table}[ht]\centering\small
+\caption{Tests of the utterance cutter on synthetic hand signals (29 frames per second).}\label{tab:livetest}
+\begin{tabular}{@{}p{6.6cm}p{4.8cm}p{2.6cm}@{}}\toprule
+Test & Expected & Result\\ \midrule
+One 3\,s utterance & one clip & one clip, 3.55\,s\\
+0.1\,s hand flick & ignored & no clip\\
+0.4\,s tracking dropout inside an utterance & not split & one clip, 3.9\,s\\
+Two utterances separated by 1.5\,s & two clips & 2.28\,s and 2.55\,s\\
+14\,s of continuous signing & cut at 10\,s & 10.03\,s and 4.24\,s\\
+Hands never raised & no clip & no clip\\ \bottomrule
+\end{tabular}
+\end{table}
+The complete system was run end to end on the laptop: the camera program tracked the landmarks, marked the start and end of each utterance and displayed the English text returned by the translator. The frame rate and the delay were not measured systematically, and no accuracy measurement with live signing was made.
+The live translations are only as good as the model. The signers differ from those in the training data, so the demonstration shows that the system works end to end and is not a measurement of accuracy.
+
+\subsection{Summary and discussion}
+Table~\ref{tab:summary} collects the main results. The system reads the signing but translates only frequent phrases.
+
+\begin{table}[ht]\centering\small
+\caption{Summary of results.}\label{tab:summary}
+\begin{tabular}{@{}p{6.0cm}p{8.3cm}@{}}\toprule
+Quantity & Result\\ \midrule
+Clips used / split & 97,317 clips; 77,378 train, 8,956 validation, 10,983 test (by source video)\\
+Final model & Transformer, 7.9\,M parameters, richer features, 40 epochs\\
+Test \bleu{} (95\% interval) & 1.90 (1.76--2.05); shuffled poses 0.16\\
+Content-word recall & 6.6\% (shuffled 0.8\%); 31\% of outputs share a content word; 19 exact matches\\
+Loss gap & $+0.74$ for R2 after 20 epochs (the signing is used)\\
+Richer features / face points & no clear difference from the baseline (paired intervals include 0)\\
+Latent thoughts (20k clips) & tied with the baseline\\
+Repeat-blocking & no change in \bleu{} ($-0.01$, interval $-0.04$ to $+0.03$)\\
+More data & \bleu{} 0.77 (20k) to 1.41 (60k) to 1.59 (97k), as a trend\\
+Training time & about 36--57 minutes per 20 epochs on a Colab GPU\\ \bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Why the \bleu{} is low.} We can offer explanations but did not test them: the supervision is at sentence level only; the labels are semi-automatic; the data contain few signers and many repeated formulaic phrases, which are easy to memorise;
+the model is small and trained from scratch without pre-training; and landmarks discard some information that video carries. The model recognises frequent phrases and falls back on stock sentences otherwise.
+That richer features, face points and the simplified latent thoughts did not clearly help suggests that the limit lies in the data and the difficulty of the task more than in the input representation, but a single run per setting cannot settle this.
+
+\paragraph{Comparison with published baselines.} The iSign paper reports pose-to-text baselines on its own test split with BLEU-4 between 0.09 and 1.47 and ROUGE-L between 7.6 and 19.1 \cite{isign2024}.
+Our scores (\bleu{} 1.90, ROUGE-L 13.7 for the final model) are of the same order. The test splits and the implementations of the metrics differ, so the numbers cannot be compared directly; they only show that very low scores are what this task gives at present.
+
+\paragraph{Alignment and context.} Limits of this kind are discussed in the iSign paper and apply here: the clips are cut from long videos, so the signing and the English sentence may not be exactly aligned, a name introduced in an earlier sentence cannot be translated from the clip alone, and role shifts in stories change the signing of the same sentence \cite{isign2024}.
+These limits affect every model trained on the data, and they probably contribute to the stock sentences we observe.
+
+\paragraph{What was not done.} The LLM rewriting step was not evaluated; each configuration was trained once; latent thoughts were tested only on 20,000 clips; the live demonstration was not timed; and no Deaf ISL signer judged the outputs.
+
+\paragraph{Training noise.} Each configuration was trained once. The bootstrap intervals measure only the noise of the test set, so a difference smaller than the interval may also be due to the random initialisation. No second seed was run, so the effect of the random initialisation on the differences between configurations is unknown.
+
+\paragraph{Label quality and domain.} The translations are semi-automatic, the content is mostly textbook and news, and a few signers appear in many clips, so the results may not carry over to other signers, other topics or free conversation.
+The webcam signers differ from the training signers, so the live demonstration can only show that the pipeline works.
+
+\paragraph{Role of the LLM.} Rewriting can in principle fix grammar but cannot recover meaning the translation model lost, and it could make a wrong sentence read convincingly. Because the step was not evaluated, no claim about its effect is made, and it should not be used to make the output look more reliable than it is.
+
+\paragraph{Possible improvements.} Pre-training the encoder on larger sign language data, better and human-validated labels, beam search, several training seeds, a larger model, and evaluation with ISL signers are the most promising next steps.
+
+% ================================================================== 4 CONCLUSION
+\section{Conclusion}
+We built a complete pipeline that translates Indian Sign Language into English from body and hand landmarks: preprocessing of 97,317 iSign clips, a Transformer encoder--decoder of 7.6--7.9 million parameters,
+an optional LLM rewriting step (implemented but not quantitatively evaluated), and a live webcam demonstration that ran on a laptop.
+
+The evaluation shows what the models learned. They use the signing: the \bleu{} falls from 1.66 to 0.19 when the landmarks of another clip are used, and the loss gap grows throughout training to $+0.74$.
+They do not translate open sentences: the final model, trained for 40 epochs, reaches a \bleu{} of 1.90 (95\% interval 1.76--2.05), only 0.2\% of its outputs match the reference exactly, and the correct outputs are short, frequent phrases from classroom material.
+More data raised the scores modestly. Richer hand-shape and motion features, face landmarks and a simplified latent-thoughts module gave no clear improvement, and repeat-blocking did not change the \bleu{}.
+
+The main contribution is therefore a working, honestly evaluated system, with controls that make the limits visible. Future work should add pre-training and better labels, repeat the runs with several seeds,
+and evaluate the outputs with Deaf ISL signers, whose involvement is essential for sign language technology \cite{bragg2019}.
+
+\clearpage
+\addcontentsline{toc}{section}{References}
+\bibliographystyle{unsrt}
+\bibliography{references}
+
+\appendix
+\section{Reproducibility}
+The code is provided with this report as the folder \texttt{isl\_translator}. The main commands (line breaks added for layout):
+
+\small
+\begin{verbatim}
+# preprocessing, with the 60 face points
+python preprocess.py --csv iSign_v1.1.csv
+    --pose_dir <poses> --out processed_face
+    --face basic --max_words 20 --max_samples 200000
+# R2 (richer features), 20 epochs
+python train.py --data processed_face --face none
+    --rel --vel --down 2 --out runs/feat --epochs 20
+    --bs 64 --val_n 2000 --amp --workers 2
+# R1: same without --rel --vel --down
+# R3: same as R2 without --face none
+# final model: rerun the R2 command with --epochs 40 --resume
+# reports and tests
+python check_gap.py --data processed_face --run runs/feat
+python analyze_predictions.py --pred runs/feat/predictions.csv
+python compare_runs.py --runs a=<csv> b=<csv>
+python decode_test.py --data processed_face --run runs/feat
+    --no_repeat 3
+\end{verbatim}
+\normalsize
+Software: Python 3.12 with MediaPipe 0.10.14 (camera program); Python 3.14 with PyTorch 2.14.1 (CPU) for the translator, preprocessing and the Gemini step; Python 3.13 and a Colab GPU for training.
+
+\section{Development notes and side experiments}
+\paragraph{A training bug found early.} In the first runs the training loss started at about 23 instead of the expected 7--8 (the logarithm of the vocabulary size), and a 400-clip test did not learn.
+The cause was a missing final normalisation layer and an oversized scaling of the word embeddings in the model. After the correction the loss started at 7.55 and fell to 5.87 in 15 epochs on the same 400 clips.
+
+\paragraph{Smoke tests.} Before the long runs, short runs on a few clips confirmed that the options work: richer features gave an input size of 352 ($134+84+134$), face points gave 254 ($134+120$), and 592 together; resuming from a saved epoch worked.
+A GPU test (Fig.~\ref{fig:gpu}) trained one epoch on 3,000 clips with mixed precision and two data workers in 12 seconds.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{figures/screens/s_gpu.png}
+\caption{GPU test run: one epoch on 3,000 clips with mixed precision (input size 352, time compression $\times2$).}\label{fig:gpu}
+\end{figure}
+
+\paragraph{Isolated phrases.} We checked whether the data contain enough repeated short phrases for a closed-set classifier. Of 108,044 clips with poses and a sentence, 9,160 have 1--3 words, but they contain 6,718 distinct phrases;
+only 19 phrases have at least 20 clips and only five have at least 50 (Table~\ref{tab:phrases}). Most of them are numbers, letters or the exercise words ``blank'' and ``dash'', so the classifier was not pursued.
+
+\begin{table}[ht]\centering\small
+\caption{The 19 phrases with at least 20 clips among the 1--3 word sentences.}\label{tab:phrases}
+\begin{tabular}{@{}p{14cm}@{}}\toprule
+``2'' (87 clips), ``1'' (78), ``blank'' (74), ``dash'' (70), ``3'' (64), ``5'' (48), ``b'' (44), ``music'' (42), ``reading is fun'' (38), ``let's talk'' (37), ``4'' (34), ``for the teacher'' (31), ``6'' (26), ``a'' (25), ``7'' (25), ``new words'' (24), ``to the teacher'' (22), ``say aloud'' (20), ``let's write'' (20). Together 809 clips.\\ \bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{CISLR.} The CISLR isolated-sign corpus \cite{cislr2022} was considered for a word-level system, but it has 4,765 words and 7,050 videos, about 1.5 videos per word, and no landmark files, which is too little data to train a normal classifier.
+
+\end{document}

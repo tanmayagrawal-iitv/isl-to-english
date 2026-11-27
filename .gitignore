@@ -1,0 +1,36 @@
+# environments and caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+# secrets: never commit API keys
+.env
+*.key
+# data (iSign is gated, non-commercial: do not redistribute)
+iSign/
+processed*/
+poses/
+*.pose
+*.npy
+*.zip
+# training outputs (large)
+runs/
+runs_full/
+runs60k/
+last.pt
+# demo runtime files
+exchange/
+live_log.csv
+webcam_last.npy
+# model: only the final checkpoint is kept in the repo
+*.pt
+!models/final/best.pt
+# LaTeX build files
+*.aux
+*.log
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.out

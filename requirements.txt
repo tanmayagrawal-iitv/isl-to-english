@@ -1,0 +1,11 @@
+# Training and evaluation (Python 3.10+; a GPU is recommended for training, e.g. Google Colab)
+torch
+numpy
+pandas
+tqdm
+pose-format
+sentencepiece
+sacrebleu
+rouge-score
+google-genai
+matplotlib

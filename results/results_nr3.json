@@ -1,0 +1,8 @@
+{
+  "test_bleu": 1.8958584593488232,
+  "test_rouge_l": 13.704671015919715,
+  "shuffled_pose_bleu": 0.15750396842945372,
+  "shuffled_pose_rouge_l": 7.549564515866029,
+  "no_repeat": 3,
+  "test_clips": 10983
+}
